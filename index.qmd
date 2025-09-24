@@ -89,7 +89,7 @@ Evaluar la utilidad y precisión de los modelos ESEM bifactor con rotación exte
 | Factor                          | Niveles                                                                 |
 |---------------------------------|-------------------------------------------------------------------------|
 | Correlación entre FGs           | .20, .50, .80                                                           |
-| Correlación entre FEs           | 0.00 (ortogonales), 0.30 (correlacionados)                              |
+| Correlación entre FEs           | 0.00 (ortogonales), 0.30 (correlacionados solo intra-FG)                              |
 | Cargas cruzadas (FE)            | "none", "phantom" (~0 ± 0.05), "0.15", "0.25", "0.40"                    |
 | % de ítems con cargas cruzadas  | "0", "20%", "40%"                                                      |
 | Ruta de cargas cruzadas (FE)    | "no aplica", "sameFG", "diffFG"                                         |
@@ -282,8 +282,9 @@ plot(esem_matrix, main = "ESEM Bifactor con carga cruzada")
     $$
     
    - **Bias de EE**: $\overline{SE} - SD(\hat \theta)$ relativo a $SD(\hat \theta)$ 
-   - **Cobertura 95 %** de los IC para $\lambda$ y $\rho$  
-    
+   
+   <!-- - **Cobertura 95 %** de los IC para $\lambda$ y $\rho$   -->
+
 ## Plan de Análisis
 
 4. **Detección de efectos espurios**  
@@ -339,7 +340,7 @@ El proyecto tendrá una estructura modular para la adecuada gestión de la simul
 └── /outputs/              # Carpeta para guardar resultados
 ```
 
-## Primero: createDesign()
+## 1: createDesign()
 
 ```{r}
 library(SimDesign)
@@ -369,10 +370,636 @@ Design <- createDesign(
 )
 ```
 
-## Primero: createDesign()
+## 1: createDesign()
 
 ```{r}
 Design
+```
+
+## 2: fixed_objects:
+
+- **Generador de cargas mínimas (\*phantom\*)**: ruido uniforme en $[-0.05,0.05]$.  
+- **`make_lambda(cond, index)`**: construcción de la matriz de cargas poblacionales ($\Lambda$):  
+  1. Cargas principales:  
+     - Generales $\lambda_{gi} \sim U(0.60,0.80)$.  
+     - Específicas $\lambda_{si} \sim U(0.25,0.35)$.
+  2. **Phantom**: se agregan pequeñas cargas cruzadas en todos los factores no principales.  
+  3. **Cargas reales** (si `crossload_mag` en {"0.15","0.25","0.40"}): se selecciona un porcentaje de ítems y se asigna la magnitud$ m $ en sectores determinados por `crossload_route`.  
+  
+## 2: fixed_objects:
+
+- **Matrices latentes de correlación (Φ)**:  
+  - Bloque FG–FG: correlación $\rho_{FG}$ en todas las covarianzas fuera de la diagonal.  
+  - Bloque FE–FE: correlación $\rho_{FE}$ análoga.  
+- **Comunidades y matriz de especificidades (Ψ)**:
+
+  $$
+  Ψ = \mathrm{diag}(1 - h^2_i)$, con $h^2_i = \sum_j \Lambda_{ij}^2
+  $$  
+  
+- **Matriz de covarianza observada (Σ)**:  
+
+  $$Σ = \Lambda\,Φ\,\Lambda' + Ψ$$
+  
+## 3: Generación de datos (02-generate.R)  
+
+**Función `Generate(condition, fixed_objects)`**:  
+
+  1. Extrae $N$ y $IDx$ de `condition`.  
+  2. Recupera la matriz `Σ = fixed_objects$cov_list[[IDx]]`.  
+  3. Simula datos multivariados $X_i \sim \mathcal{N}(0,Σ)$ usando `MASS::mvrnorm(n=N, mu=0, Sigma=Σ)`.  
+  4. Asigna nombres a las columnas (`Item1`,`Item2`,…) y retorna un `data.frame`.  
+
+## 4: Construcción de modelos (03_analyze.R)  
+- **Builder de sintaxis CFA (`build_cfa_model`)**:  
+  - Genera líneas de lavaan con la notación:  
+    
+    ```  
+    FG1 =~ Item1 + ... + Item15  
+    FE1 =~ Item1 + ... + Item5   
+    ...                          
+    FE6 =~ Item26 + ... + Item30
+    ```  
+  - Aplica restricciones de ortogonalidad o correlación entre factores específicos según `fe_correlated`.  
+- **Builder de talles ESEM (`build_xtarget`)**:  
+  - Usa `psych::make.keys()` para generar la **Target matrix** (patrón esperado de cargas cruzadas cero).  
+  - Construye **PhiTarget**, matrix oblicua de correlaciones esperadas en la rotación xtarget.
+  
+## 4: Construcción de modelos (03_analyze.R)
+
+- **Funciones de ajuste**:  
+  - `fit_cfa()`: llama a `lavaan::cfa()` con estimador MLR, extrae convergencia, CFI/TLI/RMSEA (estándar y escalado), y vectores $\lambda$ y $\phi$ (baja triangular).  
+  - `fit_esem()`:  
+    1. `lavaan::efa()` sin rotación para extraer cargas exploratorias.  
+    2. `bifactor::rotate(..., rotation='xtarget', Target, PhiTarget)` para obtener soluciones oblicuas de ESEM.  
+    3. Extrae indicadores y vectores tal como en CFA.  
+- **Funciones `Analyse_*`**:  ocho variantes combinando 1FG/2FG × ortogonal/correlado, para CFA y ESEM.  
+
+## 4: Construcción de modelos (03_analyze.R)
+
+```{r}
+#| eval: false
+## 2A. Fit CFA ----------------------------------------------------
+fit_cfa <- function(dat, n_FG, fe_correlated, fixed_objects) {
+  spec <- build_cfa_model(n_FG, fe_correlated, fixed_objects)
+  
+  fit <- lavaan::cfa(spec$syntax,
+                     data       = dat,
+                     estimator  = "MLR",
+                     orthogonal = spec$orthogonal,
+                     std.lv     = TRUE)
+  
+  converged <- as.integer(lavaan::lavInspect(fit, "converged"))
+  fm <- lavaan::fitMeasures(fit, c("cfi", "tli", "rmsea",
+                                   "cfi.scaled", "tli.scaled", "rmsea.scaled"))
+  
+  lam_std <- lavaan::standardizedSolution(fit, type = "std.all")
+  lam_vec <- lam_std$est[lam_std$op == "=~"]
+  
+  phi_mat <- lavaan::lavInspect(fit, "std.lv")$psi
+  phi_vec <- phi_mat[lower.tri(phi_mat, diag = FALSE)]
+  
+  c(converged    = converged,
+    CFI          = unname(fm["cfi"]),
+    TLI          = unname(fm["tli"]),
+    RMSEA        = unname(fm["rmsea"]),
+    CFI_scaled   = unname(fm["cfi.scaled"]),
+    TLI_scaled   = unname(fm["tli.scaled"]),
+    RMSEA_scaled = unname(fm["rmsea.scaled"]),
+    lambda       = lam_vec,
+    phi          = phi_vec)
+}
+```
+
+## 4: Construcción de modelos (03_analyze.R)
+
+```{r}
+#| eval: false
+## 2B. Fit xtarget‑ESEM --------------------------------------------------
+fit_esem <- function(dat, n_FG, fe_correlated, fixed_objects) {
+  nfactors <- n_FG + fixed_objects$n_FE
+  
+  efa_res <- lavaan::efa(data      = dat,
+                         nfactors  = nfactors,
+                         estimator = "MLR",
+                         rotation  = "none")
+  
+  loads <- as.matrix(efa_res$loadings)
+  XT    <- build_xtarget(n_FG, fe_correlated, fixed_objects)
+  
+  rot <- bifactor::rotate(loads,
+                          rotation      = "xtarget",
+                          projection     = "oblq",
+                          Target         = XT$Target,
+                          PhiTarget      = XT$PhiTarget,
+                          random_starts  = 10L)
+  
+  converged <- as.integer(rot$convergence)
+  fm <- lavaan::fitMeasures(efa_res[[1]],  # objeto lavaan dentro de la lista
+                            c("cfi", "tli", "rmsea",
+                              "cfi.scaled", "tli.scaled", "rmsea.scaled"))
+  
+  lam_vec <- as.vector(rot$lambda)
+  phi_vec <- rot$phi[lower.tri(rot$phi, diag = FALSE)]
+  
+  c(converged    = converged,
+    CFI          = unname(fm["cfi"]),
+    TLI          = unname(fm["tli"]),
+    RMSEA        = unname(fm["rmsea"]),
+    CFI_scaled   = unname(fm["cfi.scaled"]),
+    TLI_scaled   = unname(fm["tli.scaled"]),
+    RMSEA_scaled = unname(fm["rmsea.scaled"]),
+    lambda       = lam_vec,
+    phi          = phi_vec)
+}
+```
+
+## 4: Construcción de modelos (03_analyze.R)
+
+```{r}
+#| eval: false
+# --- 4. Bundle list for runSimulation -----------------------------------
+Analyse <- list(
+  CFA_1FG_FEortho  = Analyse_CFA_1FG_FEortho,
+  CFA_1FG_FEcorr   = Analyse_CFA_1FG_FEcorr,
+  CFA_2FG_FEortho  = Analyse_CFA_2FG_FEortho,
+  CFA_2FG_FEcorr   = Analyse_CFA_2FG_FEcorr,
+  ESEM_1FG_FEortho = Analyse_ESEM_1FG_FEortho,
+  ESEM_1FG_FEcorr  = Analyse_ESEM_1FG_FEcorr,
+  ESEM_2FG_FEortho = Analyse_ESEM_2FG_FEortho,
+  ESEM_2FG_FEcorr  = Analyse_ESEM_2FG_FEcorr
+)
+```
+
+## 5: Resumen de resultados (04_summarise.R)
+
+- **Entrada**: `results` (tabla de réplicas con vectores $\lambda$ y $\phi$), `condition`, `fixed_objects`.  
+- **Reconstrucción de parámetros poblacionales**:  
+  - Reconstruye $Φ_{pop}$ igual que en `fixed_objects`.  
+  - A partir de `lambda_list[[IDx]]`, extrae vectores poblacionales de cargas:  
+    - En CFA, sólo los ítems con carga no nula.  
+    - En ESEM, todos los factores cargan sobre todos los ítems.  
+    
+## 5: Resumen de resultados (04_summarise.R)
+
+- **Cálculo de sesgo y RMSE**:  
+  - Por réplica $(r=1\dots R)$:  
+  
+    $$\varepsilon^{(r)}_{λ} = \hat λ^{(r)} - λ_{pop}, \quad \mathrm{bias}_r = \frac{1}{p}\sum_i \varepsilon^{(r)}_{λ,i}, \quad \mathrm{RMSE}_r = \sqrt{\frac{1}{p}\sum_i \varepsilon^{(r)2}_{λ,i}}.$$ 
+  - Se computa la media sobre réplicas: sesgo medio y RMSE medio.  
+  - Se calcula el error estándar de esos estimadores ($\mathrm{sd}\,/\sqrt{R}$).  
+  - Análogamente para las correlaciones inter‑factoriales ($φ$). 
+
+## Finalmente...
+
+```{r}
+#| eval: false
+
+source("01_design.R")
+source("fixed_objects.R")
+source("02-generate.R")
+source("03_analyze.R")
+source("04_summarise.R")
+
+xtarget_esem_sim <- runSimulation(
+  design        = subset_design,
+  replications  = 500,          # tiny just to test
+  generate      = Generate,
+  analyse       = Analyse,
+  summarise     = Summarise,
+  fixed_objects = fixed_objects,
+  store_results = TRUE,
+  save_results  = TRUE,
+  filename      = "xtarget_esem_sim.rds",
+  save          = TRUE,
+  parallel      = TRUE,
+  ncores        = 11L,
+  # debug       = "summarise",
+  control       = list(include_replication_index = TRUE)
+)
+```
+
+
+
+# Resultados
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+
+library(tidyverse)
+load("simulation_results/xtarget_esem_sim_joined.RData")
+
+# 1) Seleccionamos y pivotamos incluyendo _scaled opcional
+ajuste <- xtarget_esem_sim_joined_results %>%
+  select(starts_with("CFA_"), starts_with("ESEM_"),
+         corr_FG, corr_FE, crossload_mag, crossload_perc, sample_size) %>%
+  pivot_longer(
+    cols = matches("\\.(CFI(_scaled)?|TLI(_scaled)?|RMSEA(_scaled)?)$"),
+    names_to  = c("model", "metric"),
+    names_sep = "\\.",
+    values_to = "value"
+  ) %>%
+  # 2) separa “CFI_scaled” en metric="CFI" + estimator="scaled"
+  separate(
+    metric,
+    into = c("stat", "estimator"),
+    sep  = "_",
+    fill = "right",
+    extra = "merge"
+  ) %>%
+  mutate(
+    estimator = ifelse(is.na(estimator), "ML", "MLR")
+  )
+
+# 3) Resumir media y SE por combinación
+ajuste_sum <- ajuste %>%
+  group_by(model, stat, estimator, corr_FE, crossload_mag, crossload_perc, sample_size) %>%
+  summarise(
+    mean = mean(value),
+    se   = sd(value) / sqrt(n()),
+    .groups = "drop"
+  ) |> 
+  mutate(
+    crossload = case_when(
+      !crossload_mag %in% c("none", "phantom") ~ paste0(crossload_mag, "\n(", as.numeric(crossload_perc)*100, "% ítems)"),
+      .default = crossload_mag
+    ),
+    crossload = fct_relevel(
+      crossload,
+      "none", "phantom"
+    )
+  )
+```
+
+## Índices de ajuste: CFI
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-width: 12.5
+#| fig-height: 7
+#| fig-align: center
+# 4) Gráfico de ejemplo: CFI (ambos estimadores) facetado por corr_FE × sample_size
+cfi_plot <- ajuste_sum %>% 
+  filter(stat == "CFI") |> 
+  mutate(model = fct_reorder(model, mean,
+                             .desc = TRUE)) |> 
+  rename("n" = sample_size,
+         "Corr FE" = corr_FE) |> 
+  ggplot(
+    aes(x = crossload, y = mean,
+        color     = model,
+        shape     = estimator,
+        group     = interaction(model, estimator))
+  ) +
+  geom_line(linetype = "dotted") +
+  geom_point(position = position_dodge(width = .5),
+             size = 3) +
+  geom_errorbar(aes(ymin = mean - se, ymax = mean + se),
+                position = position_dodge(width = .5), width = 1) +
+  scale_color_brewer(palette = "Dark2") + 
+  facet_grid(
+    n ~  `Corr FE`, 
+    labeller = label_both
+  ) +
+  labs(
+    title = "CFI (±1 SE) (ML vs MLR) por modelo y condición",
+    x     = "Magnitud de crossload",
+    y     = NULL,
+    color = NULL,
+    shape = NULL
+  ) +
+  theme_bw(base_size = 12)
+
+cfi_plot
+```
+
+## Índices de ajuste: TFI
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-width: 12.5
+#| fig-height: 7
+#| fig-align: center
+
+tli_plot <- ajuste_sum %>% 
+  filter(stat == "TLI") |> 
+  mutate(model = fct_reorder(model, mean,
+                             .desc = TRUE)) |> 
+  rename("n" = sample_size,
+         "Corr FE" = corr_FE) |> 
+  ggplot(
+    aes(x = crossload, y = mean,
+        color     = model,
+        shape     = estimator,
+        group     = interaction(model, estimator))
+  ) +
+  geom_line(linetype = "dotted") +
+  geom_point(position = position_dodge(width = .5),
+             size = 3) +
+  geom_errorbar(aes(ymin = mean - se, ymax = mean + se),
+                position = position_dodge(width = .5), width = 1) +
+  scale_color_brewer(palette = "Dark2") + 
+  facet_grid(
+    n ~  `Corr FE`, 
+    labeller = label_both
+  ) +
+  labs(
+    title = "TLI (±1 SE) (ML vs MLR) por modelo y condición",
+    x     = "Magnitud de crossload",
+    y     = NULL,
+    color = NULL,
+    shape = NULL
+  ) +
+  theme_bw(base_size = 12)
+
+tli_plot
+```
+
+## Índices de ajuste: RMSEA
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-width: 12.5
+#| fig-height: 7
+#| fig-align: center
+
+rmsea_plot <- ajuste_sum %>% 
+  filter(stat == "RMSEA") |> 
+  mutate(model = fct_reorder(model, mean,
+                             .desc = TRUE)) |> 
+  rename("n" = sample_size,
+         "Corr FE" = corr_FE) |> 
+  ggplot(
+    aes(x = crossload, y = mean,
+        color     = model,
+        shape     = estimator,
+        group     = interaction(model, estimator))
+  ) +
+  geom_line(linetype = "dotted") +
+  geom_point(position = position_dodge(width = .5),
+             size = 3) +
+  geom_errorbar(aes(ymin = mean - se, ymax = mean + se),
+                position = position_dodge(width = .5), width = 1) +
+  scale_color_brewer(palette = "Dark2") + 
+  facet_grid(
+    n ~  `Corr FE`, 
+    labeller = label_both
+  ) +
+  labs(
+    title = "RMSEA (±1 SE) (ML vs MLR) por modelo y condición",
+    x     = "Magnitud de crossload",
+    y     = NULL,
+    color = NULL,
+    shape = NULL
+  ) +
+  theme_bw(base_size = 12)
+
+rmsea_plot
+```
+
+## Bias: $\lambda$
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+# 1) Pivotamos bias y RMSE de lambda
+sesgo_rmse <- xtarget_esem_sim_joined %>% 
+  select(starts_with("CFA_"), starts_with("ESEM_"),
+         corr_FE, crossload_mag, crossload_perc, sample_size) %>%
+  pivot_longer(
+    cols = matches("\\.(bias_lambda|RMSE_lambda)$"),
+    names_to  = c("model", "metric"),
+    names_sep = "\\.",
+    values_to = "value"
+  ) %>%
+  mutate(
+    metric = recode(metric,
+                    bias_lambda = "Bias",
+                    RMSE_lambda = "RMSE")
+  )
+
+# 2) Agrupamos para media y SE
+sesgo_rmse_sum <- sesgo_rmse %>%
+  group_by(model, metric, corr_FE, crossload_mag, crossload_perc, sample_size) %>%
+  summarise(
+    mean = mean(value),
+    se   = sd(value) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  # 3) Etiqueta amigable de crossload
+  mutate(
+    crossload = case_when(
+      crossload_mag %in% c("none", "phantom") ~ crossload_mag,
+      TRUE ~ paste0(crossload_mag, "\n(", as.numeric(crossload_perc)*100, "% ítems)")
+    ),
+    crossload = fct_relevel(crossload, "none", "phantom")
+  )
+```
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-width: 12.5
+#| fig-height: 7
+#| fig-align: center
+# 4) Plot: sesgo de lambda
+bias_plot <- sesgo_rmse_sum %>% 
+  filter(metric == "Bias") %>% 
+  mutate(model = fct_reorder(model, mean, .desc = TRUE)) %>% 
+  rename(
+    n       = sample_size,
+    `Corr FE` = corr_FE
+  ) %>% 
+  ggplot(aes(
+    x     = crossload, 
+    y     = mean,
+    color = model,
+    group = model
+  )) +
+  geom_line(linetype = "dotted") +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = mean - se, ymax = mean + se),
+                width = 0.3) +
+  scale_color_brewer(palette = "Dark2") +
+  facet_grid(n ~ `Corr FE`, labeller = label_both) +
+  labs(
+    title = "Sesgo de las cargas (Bias λ ±1 SE)",
+    x     = "Magnitud de cross-load",
+    y     = NULL,
+    color = NULL
+  ) +
+  theme_bw(base_size = 12)
+
+bias_plot
+```
+
+## RMSE: $\lambda$
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-width: 12.5
+#| fig-height: 7
+#| fig-align: center
+# 5) Plot: RMSE de lambda
+rmse_plot <- sesgo_rmse_sum %>% 
+  filter(metric == "RMSE") %>% 
+  mutate(model = fct_reorder(model, mean, .desc = TRUE)) %>% 
+  rename(
+    n       = sample_size,
+    `Corr FE` = corr_FE
+  ) %>% 
+  ggplot(aes(
+    x     = crossload, 
+    y     = mean,
+    color = model,
+    group = model
+  )) +
+  geom_line(linetype = "dotted") +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = mean - se, ymax = mean + se),
+                width = 0.3) +
+  scale_color_brewer(palette = "Dark2") +
+  facet_grid(n ~ `Corr FE`, labeller = label_both) +
+  labs(
+    title = "RMSE de las cargas (RMSE λ ±1 SE)",
+    x     = "Magnitud de cros-‑load",
+    y     = NULL,
+    color = NULL
+  ) +
+  theme_bw(base_size = 12)
+
+rmse_plot
+```
+
+
+## Bias: $\phi$
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+# 1) Pivotar bias_phi y RMSE_phi
+phi_metrics <- xtarget_esem_sim_joined %>% 
+  select(starts_with("CFA_"), starts_with("ESEM_"),
+         corr_FE, crossload_mag, crossload_perc, sample_size) %>%
+  pivot_longer(
+    cols = matches("\\.(bias_phi|RMSE_phi)$"),
+    names_to  = c("model", "metric"),
+    names_sep = "\\.",
+    values_to = "value"
+  ) %>%
+  mutate(
+    metric = recode(metric,
+                    bias_phi = "Bias",
+                    RMSE_phi = "RMSE")
+  )
+
+# 2) Calcular media y SE
+phi_summary <- phi_metrics %>%
+  group_by(model, metric, corr_FE, crossload_mag, crossload_perc, sample_size) %>%
+  summarise(
+    mean = mean(value, na.rm = TRUE),
+    se   = sd(value, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  # 3) Etiquetar crossload
+  mutate(
+    crossload = case_when(
+      crossload_mag %in% c("none", "phantom") ~ crossload_mag,
+      TRUE ~ paste0(crossload_mag, "\n(", as.numeric(crossload_perc)*100, "% ítems)")
+    ),
+    crossload = fct_relevel(crossload, "none", "phantom")
+  )
+```
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-width: 12.5
+#| fig-height: 7
+#| fig-align: center
+# 4) Gráfico de Bias ϕ
+bias_phi_plot <- phi_summary %>% 
+  filter(metric == "Bias") %>% 
+  mutate(model = fct_reorder(model, mean, .desc = TRUE)) %>% 
+  rename(
+    n       = sample_size,
+    `Corr FE` = corr_FE
+  ) %>% 
+  ggplot(aes(
+    x     = crossload, 
+    y     = mean,
+    color = model,
+    group = model
+  )) +
+  geom_line(linetype = "dotted") +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = mean - se, ymax = mean + se),
+                width = 0.3) +
+  scale_color_brewer(palette = "Dark2") +
+  facet_grid(n ~ `Corr FE`, labeller = label_both) +
+  labs(
+    title = "Bias de correlaciones interfactoriales (Bias ϕ ±1 SE)",
+    x     = "Magnitud de cross-load",
+    y     = NULL,
+    color = NULL
+  ) +
+  theme_bw(base_size = 12)
+
+bias_phi_plot
+```
+
+## RMSE: $\phi$
+
+```{r}
+#| echo: false
+#| warning: false
+#| message: false
+#| fig-width: 12.5
+#| fig-height: 7
+#| fig-align: center
+# 5) Gráfico de RMSE ϕ
+rmse_phi_plot <- phi_summary %>% 
+  filter(metric == "RMSE") %>% 
+  mutate(model = fct_reorder(model, mean, .desc = TRUE)) %>% 
+  rename(
+    n       = sample_size,
+    `Corr FE` = corr_FE
+  ) %>% 
+  ggplot(aes(
+    x     = crossload, 
+    y     = mean,
+    color = model,
+    group = model
+  )) +
+  geom_line(linetype = "dotted") +
+  geom_point(size = 3) +
+  geom_errorbar(aes(ymin = mean - se, ymax = mean + se),
+                width = 0.3) +
+  scale_color_brewer(palette = "Dark2") +
+  facet_grid(n ~ `Corr FE`, labeller = label_both) +
+  labs(
+    title = "RMSE de correlaciones interfactoriales (RMSE ϕ ±1 SE)",
+    x     = "Magnitud de cross‑load",
+    y     = NULL,
+    color = NULL
+  ) +
+  theme_bw(base_size = 12)
+
+rmse_phi_plot
 ```
 
 
